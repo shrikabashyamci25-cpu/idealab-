@@ -6,6 +6,7 @@ import threading
 import base64
 import json
 import sys
+import subprocess
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from ultralytics import YOLO
 from PIL import Image
@@ -15,8 +16,8 @@ from PIL import Image
 # ==========================================
 model = YOLO("best.pt")
 classes = ["apple", "banana", "capsicum", "carrot", "onion", "potato", "tomato"]
-colors_hex = ["#FF5050", "#FFC800", "#00C864", "#0096FF", "#C800FF", "#8B5A2B", "#FF6464"]
-colors_cv  = [(255,80,80),(255,200,0),(0,200,100),(0,150,255),(200,0,255),(139,90,43),(255,100,100)]
+colors_hex = ["#cb7483", "#a2933b", "#18a7a1", "#c67f4d", "#5b97d3", "#65a467", "#a280c8"]
+colors_cv  = [(131,116,203),(59,147,162),(161,167,24),(77,127,198),(211,151,91),(103,164,101),(200,128,162)]
 
 # ==========================================
 # OV7670 SETTINGS
@@ -83,6 +84,48 @@ if use_lcd != 'n':
         print(f"[FAIL] Arduino LCD connection failed on {lcd_port}: {e}")
 else:
     print("[INFO] LCD display disabled.")
+
+# 3. Start the TrackWeight trackpad-scale reader (macOS only) if requested
+weight_process = None
+weight_lock    = threading.Lock()
+latest_weight  = 0.0
+weight_touching = False
+
+def weight_reader_thread(proc):
+    """Reads newline-delimited JSON weight readings from the trackweight-cli
+    subprocess and stores the latest value for the main loop / web dashboard."""
+    global latest_weight, weight_touching
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        with weight_lock:
+            latest_weight   = data.get("weight_g", 0.0)
+            weight_touching = data.get("touching", False)
+
+use_scale = input("\nUse the trackpad weight scale (TrackWeight CLI, macOS only)? (y/n, default y): ").strip().lower()
+if use_scale != 'n':
+    default_scale_path = "./trackweight_cli/.build/release/trackweight-cli"
+    scale_path = input(f"Path to trackweight-cli binary (default {default_scale_path}): ").strip()
+    if not scale_path:
+        scale_path = default_scale_path
+    try:
+        weight_process = subprocess.Popen(
+            [scale_path],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, bufsize=1,
+        )
+        threading.Thread(target=weight_reader_thread, args=(weight_process,), daemon=True).start()
+        print(f"[OK] Weight scale reader started ({scale_path})")
+    except Exception as e:
+        weight_process = None
+        print(f"[FAIL] Could not start weight scale reader: {e}")
+else:
+    print("[INFO] Weight scale disabled.")
 
 # ==========================================
 # YUV422 -> RGB DECODER
@@ -201,8 +244,14 @@ state = {
     "scores":     [0.0] * len(classes),
     "frame_b64":  "",
     "graph_b64":  "",
+    "weight_g":   0.0,
+    "weight_touching": False,
 }
 state_lock = threading.Lock()
+
+# Control flags set by the web dashboard (Scan / Quit buttons, SPACE key)
+scan_requested = threading.Event()
+quit_requested = threading.Event()
 
 # ==========================================
 # SEND RESULT TO LCD
@@ -219,29 +268,32 @@ def send_to_lcd(class_name: str):
 # ==========================================
 # DRAW CONFIDENCE GRAPH
 # ==========================================
+PASTEL_GREEN_CV = (110, 165, 93)   # BGR for #5da56e
+PASTEL_RED_CV   = (124, 117, 204)  # BGR for #cc757c
+
 def draw_graph(scores, detected):
-    graph = np.zeros((320, 850, 3), dtype=np.uint8) + 20
+    graph = np.zeros((320, 850, 3), dtype=np.uint8) + 8
     cv2.putText(graph, "Confidence Scores", (280, 28),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.75, (180, 220, 150), 2)
+                cv2.FONT_HERSHEY_SIMPLEX, 0.75, PASTEL_GREEN_CV, 2)
     for i, (cls, score) in enumerate(zip(classes, scores)):
         x          = 15 + i * 118
         bar_height = int(score * 200)
         y_bottom   = 260
         y_top      = y_bottom - bar_height
         cv2.rectangle(graph, (x, y_top), (x + 45, y_bottom), colors_cv[i], -1)
-        cv2.rectangle(graph, (x, y_top), (x + 45, y_bottom), (255, 255, 255), 1)
+        cv2.rectangle(graph, (x, y_top), (x + 45, y_bottom), (235, 235, 235), 1)
         if score > 0:
             cv2.putText(graph, f"{score:.2f}", (x, y_top - 8),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1)
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.38, (235, 235, 235), 1)
         cv2.putText(graph, cls, (x, y_bottom + 18),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (180, 220, 150), 1)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, PASTEL_GREEN_CV, 1)
 
     if detected in ("NULL", "—"):
         cv2.putText(graph, "No object detected", (270, 305),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (80, 80, 255), 2)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, PASTEL_RED_CV, 2)
     else:
         cv2.putText(graph, f"Result: {detected}", (270, 305),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (100, 255, 150), 2)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, PASTEL_GREEN_CV, 2)
     return graph
 
 # ==========================================
@@ -256,10 +308,12 @@ HTML = """<!DOCTYPE html>
 <style>
   @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;500;600;700&family=Space+Mono:wght@400;700&display=swap');
   :root {
-    --bg: #080e08; --surface: #0d1a0d; --card: #111f11;
-    --border: #1e3a1e; --green: #6fcf4a; --green-dim: #3a6b28;
-    --text: #d4e8c8; --muted: #4a6b40; --white: #f0f8ec;
-    --red: #ff4d4d;
+    --bg: #060706; --surface: #0e0f0e; --card: #121312;
+    --border: #24261f; --green: #5da56e; --green-dim: #1e2b20;
+    --text: #e4e2dc; --muted: #8a887f; --white: #f3f1ea;
+    --red: #cc757c;
+    --pastel-1: #cb7483; --pastel-2: #a2933b; --pastel-3: #18a7a1;
+    --pastel-4: #c67f4d; --pastel-5: #5b97d3; --pastel-6: #65a467; --pastel-7: #a280c8;
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { background: var(--bg); color: var(--text); font-family: 'Space Grotesk', sans-serif; min-height: 100vh; }
@@ -271,21 +325,34 @@ HTML = """<!DOCTYPE html>
   .status-pill { display: flex; align-items: center; gap: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 20px; padding: 6px 14px; font-size: 12px; color: var(--muted); }
   .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); animation: pulse 2s infinite; }
   @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.3} }
-  main { max-width: 1200px; margin: 0 auto; padding: 28px 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  main { max-width: 1800px; margin: 0 auto; padding: 28px 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
   .result-hero { grid-column: 1/-1; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 28px 32px; display: flex; align-items: center; justify-content: space-between; }
   .result-eyebrow { font-size: 11px; letter-spacing: 2px; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; font-family: 'Space Mono', monospace; }
   .result-class { font-family: 'Space Mono', monospace; font-size: 52px; font-weight: 700; color: var(--green); letter-spacing: -2px; line-height: 1; text-transform: uppercase; transition: color 0.3s; }
   .result-class.null { color: var(--red); }
   .result-conf { margin-top: 10px; font-size: 14px; color: var(--muted); }
   .result-conf span { color: var(--text); font-weight: 600; }
-  .lcd-mock { background: #0a1a0a; border: 2px solid #1a3a1a; border-radius: 10px; padding: 16px 24px; min-width: 240px; }
-  .lcd-row { font-family: 'Space Mono', monospace; font-size: 16px; color: #00e860; letter-spacing: 3px; line-height: 1.8; text-shadow: 0 0 8px rgba(0,232,96,0.4); }
+  .lcd-mock { background: #050605; border: 2px solid var(--green-dim); border-radius: 10px; padding: 16px 24px; min-width: 240px; }
+  .lcd-row { font-family: 'Space Mono', monospace; font-size: 16px; color: var(--green); letter-spacing: 3px; line-height: 1.8; text-shadow: 0 0 8px rgba(93,165,110,0.4); }
   .lcd-label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 1px; margin-top: 10px; text-align: center; }
+  .controls { display: flex; gap: 12px; margin-top: 18px; }
+  .btn { font-family: 'Space Mono', monospace; font-size: 13px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; padding: 10px 22px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; transition: all 0.15s; }
+  .btn:hover { border-color: var(--green); color: var(--green); }
+  .btn-scan { background: var(--green); color: var(--bg); border-color: var(--green); }
+  .btn-scan:hover { background: #74bb84; color: var(--bg); }
+  .btn-quit { color: var(--red); }
+  .btn-quit:hover { border-color: var(--red); }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; overflow: hidden; }
   .card-header { padding: 14px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
   .card-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--muted); font-family: 'Space Mono', monospace; }
   .card-badge { font-size: 10px; background: var(--green-dim); color: var(--green); border-radius: 4px; padding: 2px 8px; font-family: 'Space Mono', monospace; }
-  .card img { width: 100%; display: block; }
+  .card-wide { grid-column: 1/-1; }
+  .card img { width: 100%; display: block; object-fit: contain; background: #000; }
+  .card-wide img { max-height: 70vh; }
+  .weight-card { grid-column: 1/-1; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px 32px; display: flex; align-items: center; justify-content: space-between; }
+  .weight-value { font-family: 'Space Mono', monospace; font-size: 40px; font-weight: 700; color: var(--green); transition: color 0.3s; }
+  .weight-value.idle { color: var(--muted); }
+  .weight-label { font-size: 10px; color: var(--muted); margin-top: 6px; text-transform: uppercase; letter-spacing: 1px; }
   .bars-section { grid-column: 1/-1; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px 24px; }
   .bars-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--muted); font-family: 'Space Mono', monospace; margin-bottom: 20px; }
   .bars-grid { display: flex; gap: 12px; align-items: flex-end; height: 140px; }
@@ -315,7 +382,11 @@ HTML = """<!DOCTYPE html>
     <div>
       <div class="result-eyebrow">Last Detection</div>
       <div class="result-class" id="result-class">—</div>
-      <div class="result-conf" id="result-conf">Hold an item and press <strong>SPACE</strong></div>
+      <div class="result-conf" id="result-conf">Hold an item and press <strong>SPACE</strong>, or click Scan</div>
+      <div class="controls">
+        <button class="btn btn-scan" onclick="triggerScan()">Scan</button>
+        <button class="btn btn-quit" onclick="triggerQuit()">Quit</button>
+      </div>
     </div>
     <div>
       <div class="lcd-mock">
@@ -325,14 +396,22 @@ HTML = """<!DOCTYPE html>
       <div class="lcd-label">Arduino LCD Preview</div>
     </div>
   </div>
-  <div class="card">
+  <div class="weight-card">
+    <div>
+      <div class="result-eyebrow">Trackpad Scale</div>
+      <div class="weight-value idle" id="weight-value">— g</div>
+      <div class="weight-label" id="weight-status">no reading</div>
+    </div>
+    <button class="btn" onclick="triggerZero()">Zero</button>
+  </div>
+  <div class="card card-wide">
     <div class="card-header">
       <span class="card-title">Camera Feed</span>
       <span class="card-badge" id="cam-badge">LIVE</span>
     </div>
     <img id="cam-img" src="/frame" alt="Camera">
   </div>
-  <div class="card">
+  <div class="card card-wide">
     <div class="card-header">
       <span class="card-title">Detection Graph</span>
       <span class="card-badge">YOLOv8</span>
@@ -347,7 +426,26 @@ HTML = """<!DOCTYPE html>
 <footer>YOLOv8 Nano · Arduino Uno · 16×2 LCD · OV7670 / USB Webcam · Agriculture Quality Sorting</footer>
 <script>
   const classes = ["apple","banana","capsicum","carrot","onion","potato","tomato"];
-  const colors  = ["#FF5050","#FFC800","#00C864","#0096FF","#C800FF","#8B5A2B","#FF6464"];
+  const colors  = ["#cb7483","#a2933b","#18a7a1","#c67f4d","#5b97d3","#65a467","#a280c8"];
+
+  function triggerScan() {
+    fetch('/scan', { method: 'POST' });
+  }
+  function triggerQuit() {
+    if (confirm('Stop the detector and close the program?')) {
+      fetch('/quit', { method: 'POST' });
+    }
+  }
+  function triggerZero() {
+    fetch('/zero_scale', { method: 'POST' });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.code === 'Space') {
+      e.preventDefault();
+      triggerScan();
+    }
+  });
+
   async function update() {
     try {
       const r = await fetch('/api');
@@ -363,6 +461,10 @@ HTML = """<!DOCTYPE html>
         (d.detected === 'NULL' || d.detected === '—') ? 'No Fruit    ' : 'Detected:   ';
       document.getElementById('lcd-line2').textContent =
         (d.detected === 'NULL' || d.detected === '—') ? 'Detected    ' : d.detected.padEnd(12,' ');
+      const wv = document.getElementById('weight-value');
+      wv.textContent = d.weight_touching ? d.weight_g.toFixed(1) + ' g' : '— g';
+      wv.className = 'weight-value' + (d.weight_touching ? '' : ' idle');
+      document.getElementById('weight-status').textContent = d.weight_touching ? 'reading' : 'no reading';
       const bars = document.getElementById('bars');
       bars.innerHTML = classes.map((cls, i) => {
         const pct = Math.round(d.scores[i] * 100);
@@ -402,6 +504,8 @@ class WebHandler(BaseHTTPRequestHandler):
                     "detected":   state["detected"],
                     "confidence": state["confidence"],
                     "scores":     state["scores"],
+                    "weight_g":   state["weight_g"],
+                    "weight_touching": state["weight_touching"],
                 }
             self.send_response(200)
             self.send_header("Content-type", "application/json")
@@ -439,6 +543,28 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+    def do_POST(self):
+        if self.path == "/scan":
+            scan_requested.set()
+            self.send_response(200)
+            self.end_headers()
+        elif self.path == "/quit":
+            quit_requested.set()
+            self.send_response(200)
+            self.end_headers()
+        elif self.path == "/zero_scale":
+            if weight_process is not None:
+                try:
+                    weight_process.stdin.write("zero\n")
+                    weight_process.stdin.flush()
+                except Exception:
+                    pass
+            self.send_response(200)
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
 
 def start_web_server():
     server = HTTPServer(("localhost", 5000), WebHandler)
@@ -460,8 +586,7 @@ graph_img   = _init_graph
 
 cam_label = "OV7670" if use_ov7670 else "Webcam"
 print(f"\n[{cam_label}] Camera running.")
-print("SPACE = Scan with YOLO  |  Q = Quit")
-print("Open http://localhost:5000\n")
+print("Open http://localhost:5000 — click Scan (or press SPACE on the page) to detect, Quit to stop.\n")
 
 # ==========================================
 # HELPER: get current frame (unified interface)
@@ -485,6 +610,17 @@ def get_current_frame():
 # MAIN LOOP
 # ==========================================
 while True:
+    # ---- Quit requested from the web page? ----
+    if quit_requested.is_set():
+        break
+
+    # ---- Push latest trackpad-scale reading to the dashboard ----
+    with weight_lock:
+        w, touching = latest_weight, weight_touching
+    with state_lock:
+        state["weight_g"]        = w
+        state["weight_touching"] = touching
+
     # ---- Grab the latest frame ----
     frame = get_current_frame()
 
@@ -493,34 +629,28 @@ while True:
         waiting = np.zeros((480, 640, 3), dtype=np.uint8) + 20
         msg = "Waiting for OV7670…" if use_ov7670 else "Waiting for webcam…"
         cv2.putText(waiting, msg, (120, 240),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (100, 255, 150), 2)
-        cv2.imshow("Agri Vision Detector", waiting)
-        cv2.waitKey(30)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, PASTEL_GREEN_CV, 2)
+        _, buf = cv2.imencode(".jpg", waiting, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        with state_lock:
+            state["frame_b64"] = base64.b64encode(buf).decode()
+        time.sleep(0.03)
         continue
 
     # ---- Build display frame with overlay ----
     display = frame.copy()
     cv2.putText(display, result_text, (20, 40),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (100, 255, 150), 2)
-    cv2.putText(display, f"SPACE=Scan  Q=Quit  [{cam_label}]  | localhost:5000",
-                (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 180, 150), 1)
-
-    cv2.imshow("Agri Vision Detector", display)
-    cv2.imshow("Confidence Graph",     graph_img)
+    cv2.putText(display, f"[{cam_label}] localhost:5000",
+                (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (140, 140, 140), 1)
 
     # ---- Push frame to web dashboard ----
     _, buf = cv2.imencode(".jpg", display, [cv2.IMWRITE_JPEG_QUALITY, 75])
     with state_lock:
         state["frame_b64"] = base64.b64encode(buf).decode()
 
-    key = cv2.waitKey(1) & 0xFF
-
-    # ---- Q: quit ----
-    if key == ord("q"):
-        break
-
-    # ---- SPACE: run YOLO on current frame ----
-    elif key == ord(" "):
+    # ---- Scan requested from the web page (button or SPACE key)? ----
+    if scan_requested.is_set():
+        scan_requested.clear()
         scan_frame = frame.copy()
         print("Scanning…")
 
@@ -557,6 +687,8 @@ while True:
 
         send_to_lcd(best_class)
 
+    time.sleep(0.01)   # cap loop rate; frame is still pushed to the dashboard each iteration
+
 # ==========================================
 # CLEAN UP
 # ==========================================
@@ -568,6 +700,6 @@ if arduino_lcd:
     arduino_lcd.close()
 if arduino_ov:
     arduino_ov.close()
-
-cv2.destroyAllWindows()
+if weight_process:
+    weight_process.terminate()
 print("\nProgram closed.")
