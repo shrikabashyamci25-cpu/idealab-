@@ -6,7 +6,6 @@ import threading
 import base64
 import json
 import sys
-import subprocess
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from ultralytics import YOLO
 from PIL import Image
@@ -84,48 +83,6 @@ if use_lcd != 'n':
         print(f"[FAIL] Arduino LCD connection failed on {lcd_port}: {e}")
 else:
     print("[INFO] LCD display disabled.")
-
-# 3. Start the TrackWeight trackpad-scale reader (macOS only) if requested
-weight_process = None
-weight_lock    = threading.Lock()
-latest_weight  = 0.0
-weight_touching = False
-
-def weight_reader_thread(proc):
-    """Reads newline-delimited JSON weight readings from the trackweight-cli
-    subprocess and stores the latest value for the main loop / web dashboard."""
-    global latest_weight, weight_touching
-    for line in proc.stdout:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            data = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        with weight_lock:
-            latest_weight   = data.get("weight_g", 0.0)
-            weight_touching = data.get("touching", False)
-
-use_scale = input("\nUse the trackpad weight scale (TrackWeight CLI, macOS only)? (y/n, default y): ").strip().lower()
-if use_scale != 'n':
-    default_scale_path = "./trackweight_cli/.build/release/trackweight-cli"
-    scale_path = input(f"Path to trackweight-cli binary (default {default_scale_path}): ").strip()
-    if not scale_path:
-        scale_path = default_scale_path
-    try:
-        weight_process = subprocess.Popen(
-            [scale_path],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, bufsize=1,
-        )
-        threading.Thread(target=weight_reader_thread, args=(weight_process,), daemon=True).start()
-        print(f"[OK] Weight scale reader started ({scale_path})")
-    except Exception as e:
-        weight_process = None
-        print(f"[FAIL] Could not start weight scale reader: {e}")
-else:
-    print("[INFO] Weight scale disabled.")
 
 # ==========================================
 # YUV422 -> RGB DECODER
@@ -245,9 +202,10 @@ state = {
     "frame_b64":  "",
     "graph_b64":  "",
     "weight_g":   0.0,
-    "weight_touching": False,
+    "history":    [],   # most-recent-first log of {time, detected, confidence, weight_g}
 }
 state_lock = threading.Lock()
+MAX_HISTORY = 20
 
 # Control flags set by the web dashboard (Scan / Quit buttons, SPACE key)
 scan_requested = threading.Event()
@@ -349,10 +307,18 @@ HTML = """<!DOCTYPE html>
   .card-wide { grid-column: 1/-1; }
   .card img { width: 100%; display: block; object-fit: contain; background: #000; }
   .card-wide img { max-height: 70vh; }
-  .weight-card { grid-column: 1/-1; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px 32px; display: flex; align-items: center; justify-content: space-between; }
-  .weight-value { font-family: 'Space Mono', monospace; font-size: 40px; font-weight: 700; color: var(--green); transition: color 0.3s; }
-  .weight-value.idle { color: var(--muted); }
+  .weight-card { grid-column: 1/-1; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px 32px; display: flex; align-items: center; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+  .weight-input-row { display: flex; align-items: center; gap: 10px; }
+  .weight-input { font-family: 'Space Mono', monospace; font-size: 28px; font-weight: 700; color: var(--green); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; width: 140px; }
+  .weight-input:focus { outline: none; border-color: var(--green); }
+  .weight-unit { font-size: 13px; color: var(--muted); }
   .weight-label { font-size: 10px; color: var(--muted); margin-top: 6px; text-transform: uppercase; letter-spacing: 1px; }
+  .history-table { grid-column: 1/-1; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px 24px; }
+  .history-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .history-table th { text-align: left; color: var(--muted); font-family: 'Space Mono', monospace; font-size: 10px; text-transform: uppercase; letter-spacing: 1px; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+  .history-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  .history-table tr:last-child td { border-bottom: none; }
+  .history-empty { color: var(--muted); font-size: 13px; padding: 8px 10px; }
   .bars-section { grid-column: 1/-1; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px 24px; }
   .bars-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--muted); font-family: 'Space Mono', monospace; margin-bottom: 20px; }
   .bars-grid { display: flex; gap: 12px; align-items: flex-end; height: 140px; }
@@ -398,11 +364,22 @@ HTML = """<!DOCTYPE html>
   </div>
   <div class="weight-card">
     <div>
-      <div class="result-eyebrow">Trackpad Scale</div>
-      <div class="weight-value idle" id="weight-value">— g</div>
-      <div class="weight-label" id="weight-status">no reading</div>
+      <div class="result-eyebrow">Weight</div>
+      <div class="weight-input-row">
+        <input class="weight-input" type="number" id="weight-input" step="0.1" min="0" placeholder="0.0">
+        <span class="weight-unit">grams</span>
+        <button class="btn btn-scan" onclick="submitWeight()">Set</button>
+      </div>
+      <div class="weight-label">Enter the weight, then click Scan to log it with the detection</div>
     </div>
-    <button class="btn" onclick="triggerZero()">Zero</button>
+  </div>
+  <div class="history-table">
+    <div class="bars-title">Tracked Readings</div>
+    <table>
+      <thead><tr><th>Time</th><th>Detected</th><th>Confidence</th><th>Weight</th></tr></thead>
+      <tbody id="history-body"></tbody>
+    </table>
+    <div class="history-empty" id="history-empty">No readings logged yet — enter a weight and press Scan.</div>
   </div>
   <div class="card card-wide">
     <div class="card-header">
@@ -436,11 +413,16 @@ HTML = """<!DOCTYPE html>
       fetch('/quit', { method: 'POST' });
     }
   }
-  function triggerZero() {
-    fetch('/zero_scale', { method: 'POST' });
+  function submitWeight() {
+    const v = parseFloat(document.getElementById('weight-input').value);
+    fetch('/set_weight', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ weight_g: isNaN(v) ? 0 : v }),
+    });
   }
   document.addEventListener('keydown', (e) => {
-    if (e.code === 'Space') {
+    if (e.code === 'Space' && e.target.tagName !== 'INPUT') {
       e.preventDefault();
       triggerScan();
     }
@@ -461,10 +443,15 @@ HTML = """<!DOCTYPE html>
         (d.detected === 'NULL' || d.detected === '—') ? 'No Fruit    ' : 'Detected:   ';
       document.getElementById('lcd-line2').textContent =
         (d.detected === 'NULL' || d.detected === '—') ? 'Detected    ' : d.detected.padEnd(12,' ');
-      const wv = document.getElementById('weight-value');
-      wv.textContent = d.weight_touching ? d.weight_g.toFixed(1) + ' g' : '— g';
-      wv.className = 'weight-value' + (d.weight_touching ? '' : ' idle');
-      document.getElementById('weight-status').textContent = d.weight_touching ? 'reading' : 'no reading';
+      const wInput = document.getElementById('weight-input');
+      if (document.activeElement !== wInput) wInput.value = d.weight_g ? d.weight_g.toFixed(1) : '';
+      const hBody  = document.getElementById('history-body');
+      const hEmpty = document.getElementById('history-empty');
+      hEmpty.style.display = d.history.length ? 'none' : 'block';
+      hBody.innerHTML = d.history.map(h =>
+        '<tr><td>' + h.time + '</td><td>' + h.detected + '</td><td>' +
+        (h.confidence * 100).toFixed(1) + '%</td><td>' + h.weight_g.toFixed(1) + ' g</td></tr>'
+      ).join('');
       const bars = document.getElementById('bars');
       bars.innerHTML = classes.map((cls, i) => {
         const pct = Math.round(d.scores[i] * 100);
@@ -505,7 +492,7 @@ class WebHandler(BaseHTTPRequestHandler):
                     "confidence": state["confidence"],
                     "scores":     state["scores"],
                     "weight_g":   state["weight_g"],
-                    "weight_touching": state["weight_touching"],
+                    "history":    state["history"],
                 }
             self.send_response(200)
             self.send_header("Content-type", "application/json")
@@ -552,14 +539,19 @@ class WebHandler(BaseHTTPRequestHandler):
             quit_requested.set()
             self.send_response(200)
             self.end_headers()
-        elif self.path == "/zero_scale":
-            if weight_process is not None:
-                try:
-                    weight_process.stdin.write("zero\n")
-                    weight_process.stdin.flush()
-                except Exception:
-                    pass
-            self.send_response(200)
+        elif self.path == "/set_weight":
+            length = int(self.headers.get("Content-Length", 0))
+            body   = self.rfile.read(length) if length else b""
+            try:
+                weight_g = float(json.loads(body).get("weight_g", 0.0))
+            except (ValueError, json.JSONDecodeError, AttributeError):
+                weight_g = None
+            if weight_g is not None:
+                with state_lock:
+                    state["weight_g"] = max(0.0, weight_g)
+                self.send_response(200)
+            else:
+                self.send_response(400)
             self.end_headers()
         else:
             self.send_response(404)
@@ -613,13 +605,6 @@ while True:
     # ---- Quit requested from the web page? ----
     if quit_requested.is_set():
         break
-
-    # ---- Push latest trackpad-scale reading to the dashboard ----
-    with weight_lock:
-        w, touching = latest_weight, weight_touching
-    with state_lock:
-        state["weight_g"]        = w
-        state["weight_touching"] = touching
 
     # ---- Grab the latest frame ----
     frame = get_current_frame()
@@ -684,6 +669,14 @@ while True:
             state["confidence"] = best_conf
             state["scores"]     = scores
             state["graph_b64"]  = base64.b64encode(gbuf).decode()
+            state["history"].insert(0, {
+                "time":       time.strftime("%H:%M:%S"),
+                "detected":   best_class,
+                "confidence": best_conf,
+                "weight_g":   state["weight_g"],
+            })
+            del state["history"][MAX_HISTORY:]
+            state["weight_g"] = 0.0   # require a fresh weight entry before the next scan
 
         send_to_lcd(best_class)
 
@@ -700,6 +693,4 @@ if arduino_lcd:
     arduino_lcd.close()
 if arduino_ov:
     arduino_ov.close()
-if weight_process:
-    weight_process.terminate()
 print("\nProgram closed.")
